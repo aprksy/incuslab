@@ -1,0 +1,93 @@
+#!/bin/bash
+# incus-clone - Safely clone an Incus container from a base image
+# Resets first-boot flag so plugins run on first start
+
+set -euo pipefail
+
+SCRIPT_NAME=$(basename "$0")
+
+usage() {
+    cat << EOF
+Usage: $SCRIPT_NAME <source-container> <new-name> [project]
+
+Clones a container from a base image and prepares it for first-boot setup.
+Useful when your base container has pre-installed packages, users, etc.
+
+Example:
+  $SCRIPT_NAME base-container web01
+  $SCRIPT_NAME base-db pg-prod-01 default
+
+This script:
+  1. Copies the container
+  2. Unsets 'environment.firstboot.done' so automation runs on first boot
+  3. (Optional) Start the container
+
+EOF
+}
+
+# Argument parsing
+if [[ $# -lt 2 ]]; then
+    usage
+    exit 1
+fi
+
+AUTO_START=false
+while getopts "hs" opt; do
+    case $opt in
+        s) AUTO_START=true ;;
+        h) usage; exit 0 ;;
+        *) usage; exit 1 ;;
+    esac
+done
+shift $((OPTIND-1))
+
+SOURCE="$1"
+NEW_NAME="$2"
+PROJECT="${3:-default}"  # Optional third arg: project
+
+if ! [[ "$NEW_NAME" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+    echo "❌ Invalid name: '$NEW_NAME'. Use lowercase letters, numbers, hyphens." >&2
+    exit 1
+fi
+
+# Validate input
+if ! incus info "$SOURCE" &>/dev/null; then
+    echo "❌ Source container '$SOURCE' not found!" >&2
+    exit 1
+fi
+
+if incus info "$NEW_NAME" &>/dev/null; then
+    echo "❌ Destination container '$NEW_NAME' already exists!" >&2
+    exit 1
+fi
+
+echo "🚀 Cloning '$SOURCE' → '$NEW_NAME' (project: $PROJECT)"
+
+# Step 1: Copy the container
+incus copy "$SOURCE" "$NEW_NAME"
+
+# Step 2: Unset firstboot label so setup runs again
+echo "🔖 Resetting first-boot flag: environment.firstboot.done"
+incus config unset "$NEW_NAME" environment.firstboot.done || {
+    echo "⚠️ No firstboot label found — that's OK."
+}
+
+# Optional: Add description
+incus config set "$NEW_NAME" \
+    volatile.apply_template=once \
+    user.clone_source="$SOURCE" \
+    user.cloned_at="$(date -Iseconds)" \
+    user.description="Cloned from $SOURCE for dynamic setup on first boot"
+
+echo "✅ Container '$NEW_NAME' created and prepared for first-boot automation."
+
+# Final hint
+echo
+echo "💡 Next steps:"
+echo "   incus start $NEW_NAME          # Will trigger SSH key regeneration, etc."
+echo "   incus exec $NEW_NAME -- bash  # Jump in"
+
+if [ "$AUTO_START" = true ]; then
+    echo "▶️ Starting $NEW_NAME..."
+    incus start "$NEW_NAME"
+fi
